@@ -14,7 +14,7 @@ use indicatif_log_bridge::LogWrapper;
 use log::{debug, error, info, warn};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::{sync::Arc, time::Duration};
+use std::{io, sync::Arc, sync::atomic::Ordering, time::Duration};
 use tokio::sync::Mutex;
 
 mod cli;
@@ -170,7 +170,6 @@ async fn run_mcp(args: Cli) -> anyhow::Result<()> {
     // "failed to connect". Serve the stdio connection regardless; run_tests reports clearly while
     // it has no port.
     let listener = bind_first_free_mcp_port().await;
-
     let coord = Arc::new(McpCoord::new(listener.is_some()));
     let state = AppState {
         args: args.clone(),
@@ -178,52 +177,77 @@ async fn run_mcp(args: Cli) -> anyhow::Result<()> {
         coord: Coordinator::Mcp(coord.clone()),
     };
 
-    match listener {
-        Some((listener, port)) => {
-            info!("jest-companion MCP server reachable on 127.0.0.1:{port}");
-            tokio::spawn(async move {
-                if let Err(e) = axum::serve(listener, router(state)).await {
-                    error!("HTTP server error: {e}");
-                }
-            });
-        }
-        None => {
-            warn!(
-                "All MCP ports ({MCP_PORT_MIN}-{MCP_PORT_MAX}) are in use, so too many \
-                 jest-companion MCP servers are already running. This instance will connect, and \
-                 run_tests will become available as soon as one of them exits."
-            );
-            // Keep retrying in the background so this server heals once a port frees up, rather
-            // than staying broken for its whole lifetime while ports sit idle.
-            let coord = coord.clone();
-            tokio::spawn(async move {
-                loop {
-                    tokio::time::sleep(Duration::from_secs(2)).await;
-                    if let Some((listener, port)) = bind_first_free_mcp_port().await {
-                        coord
-                            .http_available
-                            .store(true, std::sync::atomic::Ordering::Relaxed);
-                        info!("jest-companion MCP server now reachable on 127.0.0.1:{port}");
-                        if let Err(e) = axum::serve(listener, router(state)).await {
-                            error!("HTTP server error: {e}");
-                        }
-                        return;
-                    }
-                }
-            });
-        }
-    }
+    tokio::spawn(serve_mcp_http(coord.clone(), state, listener));
 
     mcp::serve(coord, args, config).await
 }
 
 async fn bind_first_free_mcp_port() -> Option<(tokio::net::TcpListener, u16)> {
-    for port in MCP_PORT_MIN..=MCP_PORT_MAX {
-        if let Ok(listener) = tokio::net::TcpListener::bind(("127.0.0.1", port)).await {
-            return Some((listener, port));
+    bind_first_free_port(MCP_PORT_MIN..=MCP_PORT_MAX).await
+}
+
+async fn bind_first_free_port(
+    ports: impl IntoIterator<Item = u16>,
+) -> Option<(tokio::net::TcpListener, u16)> {
+    for port in ports {
+        match tokio::net::TcpListener::bind(("127.0.0.1", port)).await {
+            Ok(listener) => return Some((listener, port)),
+            Err(e) if e.kind() == io::ErrorKind::AddrInUse => {
+                debug!("MCP port 127.0.0.1:{port} is already in use; trying the next port");
+            }
+            Err(e) => {
+                warn!("Could not bind MCP port 127.0.0.1:{port}: {e}");
+            }
         }
     }
     None
+}
+
+async fn serve_mcp_http(
+    coord: Arc<McpCoord>,
+    state: AppState,
+    initial_listener: Option<(tokio::net::TcpListener, u16)>,
+) {
+    let mut next_listener = initial_listener;
+    let mut warned_all_ports_in_use = false;
+
+    loop {
+        let bound = match next_listener.take() {
+            Some(bound) => Some(bound),
+            None => bind_first_free_mcp_port().await,
+        };
+
+        let Some((listener, port)) = bound else {
+            coord.http_available.store(false, Ordering::Relaxed);
+
+            if !warned_all_ports_in_use {
+                warned_all_ports_in_use = true;
+                warn!(
+                    "All MCP ports ({MCP_PORT_MIN}-{MCP_PORT_MAX}) are in use, so too many \
+                     jest-companion MCP servers are already running. This instance will connect, \
+                     and run_tests will become available as soon as one of them exits."
+                );
+            } else {
+                debug!("All MCP ports ({MCP_PORT_MIN}-{MCP_PORT_MAX}) are still in use; retrying");
+            }
+
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            continue;
+        };
+
+        warned_all_ports_in_use = false;
+        coord.http_available.store(true, Ordering::Relaxed);
+        info!("jest-companion MCP server reachable on 127.0.0.1:{port}");
+
+        if let Err(e) = axum::serve(listener, router(state.clone())).await {
+            error!("HTTP server error on 127.0.0.1:{port}: {e}");
+        } else {
+            warn!("HTTP server on 127.0.0.1:{port} stopped unexpectedly");
+        }
+
+        coord.http_available.store(false, Ordering::Relaxed);
+        tokio::time::sleep(Duration::from_secs(2)).await;
+    }
 }
 
 fn router(state: AppState) -> Router {
@@ -581,6 +605,36 @@ mod tests {
             .unwrap();
         let body: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
         (status, body)
+    }
+
+    #[tokio::test]
+    async fn bind_first_free_port_skips_occupied_ports() {
+        let occupied = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let occupied_port = occupied.local_addr().unwrap().port();
+
+        let free_probe = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let free_port = free_probe.local_addr().unwrap().port();
+        drop(free_probe);
+
+        let (_listener, port) = bind_first_free_port([occupied_port, free_port])
+            .await
+            .expect("the second port should be free");
+
+        assert_eq!(port, free_port);
+    }
+
+    #[tokio::test]
+    async fn bind_first_free_port_returns_none_when_all_ports_are_occupied() {
+        let first = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let second = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let ports = [
+            first.local_addr().unwrap().port(),
+            second.local_addr().unwrap().port(),
+        ];
+
+        let bound = bind_first_free_port(ports).await;
+
+        assert!(bound.is_none());
     }
 
     // The bug fix: in one-shot CLI mode the first poll runs the tests, but every later poll (a
