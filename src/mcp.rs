@@ -5,91 +5,32 @@
 //! The actual test running still happens exactly like the one-shot CLI: the HTTP server in
 //! `main.rs` waits for the Studio plugin to poll, hands it the requested options, and
 //! collects the output. The difference is that in MCP mode we keep the HTTP server alive
-//! across many runs and route each run's output and result back to the awaiting tool call
-//! (via [`McpCoord`]) rather than printing it and exiting the process.
+//! across many runs and route each run through the shared machine-local broker rather than
+//! printing it and exiting the process.
 
-use crate::{cli::Cli, config::Config};
+use crate::{
+    broker::{BrokerClient, BrokerRunRequest, BrokerRunResponse},
+    cli::Cli,
+    config::Config,
+};
 use log::{debug, warn};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::{
-    sync::Arc,
-    sync::atomic::{AtomicBool, Ordering},
-    time::Duration,
-};
-use tokio::{
-    io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
-    sync::{Mutex, oneshot},
-};
-
-/// Coordinates a single in-flight test run between the MCP tool call and the HTTP handlers.
-///
-/// Only one run can be active at a time. The tool call inserts an [`ActiveRun`], the `/poll`
-/// handler dispatches its options to the plugin, the `/write` handler appends output, and the
-/// `/results` (or `/run-error`) handler signals completion through `done`.
-pub struct McpCoord {
-    pub active: Mutex<Option<ActiveRun>>,
-    /// Serializes `run_tests` calls on this server. Requests are handled concurrently, so two
-    /// agents sharing the connection can call `run_tests` at once; the second queues here (tokio
-    /// mutexes are FIFO) and starts as soon as the first finishes, instead of erroring out.
-    pub run_slot: Mutex<()>,
-    /// Whether this process has an HTTP port the Studio plugin can report to. Starts false when
-    /// every port in the range was taken; the background rebinder in `main.rs` flips it to true
-    /// once another server exits and a port frees up.
-    pub http_available: AtomicBool,
-    /// Set once the Studio plugin has polled us at least once. Lets `run_tests` tell "Studio isn't
-    /// open" (never polled) apart from "Studio is open but busy running another agent's suite"
-    /// (polled before, just hasn't picked this run up yet) so we don't give up too early while
-    /// queued behind another run.
-    pub ever_polled: AtomicBool,
-}
-
-impl McpCoord {
-    pub fn new(http_available: bool) -> Self {
-        Self {
-            active: Mutex::new(None),
-            run_slot: Mutex::new(()),
-            http_available: AtomicBool::new(http_available),
-            ever_polled: AtomicBool::new(false),
-        }
-    }
-}
-
-pub struct ActiveRun {
-    /// Project names (from the config) to run.
-    pub projects: Vec<String>,
-    /// The merged runCLI options to hand to the plugin, as a JSON object.
-    pub options: Value,
-    /// Set once `/poll` has handed this run to the plugin, so we don't dispatch it twice.
-    pub dispatched: bool,
-    /// Accumulated `/write` output from the plugin.
-    pub output: String,
-    /// Resolved once the run finishes (or errors). Taken by whichever handler completes first.
-    pub done: Option<oneshot::Sender<Outcome>>,
-}
-
-/// How a run finished, as reported by the plugin / HTTP handlers.
-pub enum Outcome {
-    /// `/results` arrived; `bool` is whether every suite passed.
-    Finished(bool),
-    /// `/run-error` arrived: the plugin hit an error while running.
-    RunError,
-    /// The plugin never picked the run up in time (Studio probably isn't open).
-    NotConnected,
-}
+use std::{collections::HashMap, sync::Arc};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::{sync::Mutex, task::JoinHandle};
 
 /// Run the MCP stdio loop until stdin closes (the client disconnects).
-pub async fn serve(coord: Arc<McpCoord>, cli: Arc<Cli>, config: Arc<Config>) -> anyhow::Result<()> {
-    serve_io(tokio::io::stdin(), tokio::io::stdout(), coord, cli, config).await
+pub async fn serve(broker: Arc<BrokerClient>, cli: Arc<Cli>) -> anyhow::Result<()> {
+    serve_io(tokio::io::stdin(), tokio::io::stdout(), broker, cli).await
 }
 
 /// The actual serve loop, generic over the transport so tests can drive it in-memory.
 async fn serve_io<R, W>(
     reader: R,
     writer: W,
-    coord: Arc<McpCoord>,
+    broker: Arc<BrokerClient>,
     cli: Arc<Cli>,
-    config: Arc<Config>,
 ) -> anyhow::Result<()>
 where
     R: tokio::io::AsyncRead + Unpin,
@@ -119,6 +60,7 @@ where
     });
 
     debug!("MCP server ready on stdio");
+    let in_flight = Arc::new(Mutex::new(HashMap::<String, JoinHandle<()>>::new()));
 
     while let Some(line) = lines.next_line().await? {
         let line = line.trim();
@@ -134,36 +76,63 @@ where
             }
         };
 
+        {
+            let mut tasks = in_flight.lock().await;
+            tasks.retain(|_, task| !task.is_finished());
+        }
+
+        if msg.get("method").and_then(Value::as_str) == Some("notifications/cancelled") {
+            if let Some(key) = msg
+                .get("params")
+                .and_then(|params| params.get("requestId"))
+                .and_then(request_key)
+                && let Some(task) = in_flight.lock().await.remove(&key)
+            {
+                // Dropping the broker submission closes its waiter. The broker sweeper removes
+                // cancelled queued/active work and immediately promotes the next live request.
+                task.abort();
+            }
+            continue;
+        }
+
         // Handle each request on its own task. MCP clients multiplex several agents over one
         // server process, so a long run_tests must not block pings, tools/list, or another
         // agent's call — with a sequential loop, one agent's 5-minute run made the server look
         // dead to everyone else sharing the connection.
-        let coord = coord.clone();
+        let broker = broker.clone();
         let cli = cli.clone();
-        let config = config.clone();
         let tx = tx.clone();
-        tokio::spawn(async move {
-            if let Some(response) = handle_message(&msg, &coord, &cli, &config).await {
+        let request_key = msg.get("id").and_then(request_key);
+        let task = tokio::spawn(async move {
+            if let Some(response) = handle_message(&msg, &broker, &cli).await {
                 let _ = tx.send(response);
             }
         });
+        if let Some(request_key) = request_key
+            && let Some(previous) = in_flight.lock().await.insert(request_key, task)
+        {
+            previous.abort();
+        }
     }
 
-    // Returning tears down the process, including any in-flight requests — the client is gone,
-    // so there is nobody left to answer.
+    // The client is gone, so cancel every detached request. This closes their broker waiters and
+    // lets another MCP process continue the shared FIFO while the owner drains cleanly.
+    for (_, task) in in_flight.lock().await.drain() {
+        task.abort();
+    }
     debug!("stdin closed, shutting down MCP server");
     Ok(())
+}
+
+fn request_key(id: &Value) -> Option<String> {
+    matches!(id, Value::String(_) | Value::Number(_))
+        .then(|| serde_json::to_string(id).expect("JSON-RPC request IDs always serialize"))
 }
 
 const SERVER_NAME: &str = "jest-companion";
 const DEFAULT_PROTOCOL_VERSION: &str = "2025-06-18";
 
-async fn handle_message(
-    msg: &Value,
-    coord: &Arc<McpCoord>,
-    cli: &Arc<Cli>,
-    config: &Arc<Config>,
-) -> Option<Value> {
+async fn handle_message(msg: &Value, broker: &Arc<BrokerClient>, cli: &Arc<Cli>) -> Option<Value> {
     let method = msg.get("method").and_then(Value::as_str)?;
     // Notifications have no `id` and never get a response.
     let id = msg.get("id").cloned();
@@ -200,7 +169,7 @@ async fn handle_message(
                 .get("arguments")
                 .cloned()
                 .unwrap_or_else(|| json!({}));
-            let result = call_tool(name, arguments, coord, cli, config).await;
+            let result = call_tool(name, arguments, broker, cli).await;
             Some(success(id, result))
         }
         // We don't offer resources or prompts, but answering keeps clients that probe happy.
@@ -239,10 +208,14 @@ fn tool_definitions() -> Value {
             "description": "Run jest-lua tests in the connected Roblox Studio instance and return \
                 the test output. Roblox Studio must be open with the jest-companion plugin \
                 installed. All arguments are optional; any provided runCLI option overrides the \
-                jest-companion CLI default.",
+                jest-companion CLI default. clearStudioOutput is a jest-companion transport option.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
+                    "clearStudioOutput": {
+                        "type": "boolean",
+                        "description": "Clear Roblox Studio's Output window before this run. Defaults to false; captured Jest output is already run-scoped."
+                    },
                     "testNamePattern": {
                         "type": "string",
                         "description": "Run only tests whose full name (test name plus surrounding describe blocks) matches this regex."
@@ -316,13 +289,15 @@ fn tool_definitions() -> Value {
 async fn call_tool(
     name: &str,
     arguments: Value,
-    coord: &Arc<McpCoord>,
+    broker: &Arc<BrokerClient>,
     cli: &Arc<Cli>,
-    config: &Arc<Config>,
 ) -> Value {
     match name {
-        "run_tests" => run_tests_tool(arguments, coord, cli, config).await,
-        "list_projects" => list_projects_tool(config),
+        "run_tests" => run_tests_tool(arguments, broker, cli).await,
+        "list_projects" => match load_config(cli).await {
+            Ok(config) => list_projects_tool(&config),
+            Err(error) => text_result(error.to_string(), true),
+        },
         other => text_result(format!("Unknown tool: {other}"), true),
     }
 }
@@ -345,12 +320,30 @@ fn list_projects_tool(config: &Config) -> Value {
     text_result(format!("Configured projects:\n{}", lines.join("\n")), false)
 }
 
+async fn load_config(cli: &Cli) -> anyhow::Result<Config> {
+    let path = cli.path.join("jest-companion.toml");
+    let contents = tokio::fs::read_to_string(&path).await.map_err(|error| {
+        anyhow::anyhow!(
+            "Could not read jest-companion config '{}': {error}",
+            path.display()
+        )
+    })?;
+    toml::from_str(&contents).map_err(|error| {
+        anyhow::anyhow!(
+            "Could not parse jest-companion config '{}': {error}",
+            path.display()
+        )
+    })
+}
+
 /// runCLI options accepted by the `run_tests` tool. Mirrors [`crate::cli::JestOptions`] but with
 /// plain optional fields so it both deserializes cleanly from tool arguments and serializes to a
 /// JSON object containing only the keys the caller provided (`skip_serializing_if`).
 #[derive(Debug, Default, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct ToolOptions {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    clear_studio_output: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     clear_mocks: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -388,18 +381,18 @@ struct RunTestsParams {
     projects: Option<Vec<String>>,
 }
 
-async fn run_tests_tool(
-    arguments: Value,
-    coord: &Arc<McpCoord>,
-    cli: &Arc<Cli>,
-    config: &Arc<Config>,
-) -> Value {
+async fn run_tests_tool(arguments: Value, broker: &Arc<BrokerClient>, cli: &Arc<Cli>) -> Value {
     let params: RunTestsParams = match serde_json::from_value(arguments) {
         Ok(params) => params,
         Err(e) => return text_result(format!("Invalid arguments for run_tests: {e}"), true),
     };
 
-    match run_tests(params, coord, cli, config).await {
+    let config = match load_config(cli).await {
+        Ok(config) => Arc::new(config),
+        Err(error) => return text_result(error.to_string(), true),
+    };
+
+    match run_tests(params, broker, cli, &config).await {
         Ok((output, success)) => {
             let header = if success {
                 "Test run PASSED"
@@ -421,23 +414,13 @@ async fn run_tests_tool(
 
 async fn run_tests(
     params: RunTestsParams,
-    coord: &Arc<McpCoord>,
+    broker: &Arc<BrokerClient>,
     cli: &Arc<Cli>,
     config: &Arc<Config>,
 ) -> anyhow::Result<(String, bool)> {
-    if !coord.http_available.load(Ordering::Relaxed) {
-        anyhow::bail!(
-            "This jest-companion MCP server has no HTTP port yet, so it can't reach the Studio \
-             plugin: every port in its range is held by other jest-companion MCP servers. It \
-             keeps retrying in the background, so try again once one of them exits."
-        );
-    }
-
     let all_projects: Vec<String> = config.projects.keys().cloned().collect();
     if all_projects.is_empty() {
-        anyhow::bail!(
-            "No projects are configured. Add a [projects] table to jest-companion.toml and restart the MCP server."
-        );
+        anyhow::bail!("No projects are configured. Add a [projects] table to jest-companion.toml.");
     }
 
     let projects = match &params.projects {
@@ -467,80 +450,77 @@ async fn run_tests(
         }
     }
 
-    // One run at a time per server: if another agent's run is in flight on this connection,
-    // queue behind it instead of failing the call. Each holder is bounded by run_timeout below,
-    // so the wait is bounded by queue position.
-    let _slot = coord.run_slot.lock().await;
+    let project_root = tokio::fs::canonicalize(&cli.path).await.map_err(|error| {
+        anyhow::anyhow!(
+            "Could not canonicalize jest-companion project root '{}': {error}",
+            cli.path.display()
+        )
+    })?;
 
-    let (tx, rx) = oneshot::channel();
-    {
-        let mut active = coord.active.lock().await;
-        *active = Some(ActiveRun {
+    // A missing/deleted marker means compilation is pending or failed. Wait before enqueueing so
+    // the globally shared broker never advertises a knowingly stale run.
+    let freshness = crate::freshness::wait(config, &project_root).await?;
+    let response = broker
+        .submit(BrokerRunRequest {
+            run_id: uuid::Uuid::new_v4().to_string(),
+            project_root,
+            config: (**config).clone(),
             projects,
             options,
-            dispatched: false,
-            output: String::new(),
-            done: Some(tx),
-        });
-    }
-
-    // If Studio never even polls us, give up after the connect timeout so the tool call doesn't
-    // hang. But if Studio HAS polled us before, it's open — it just hasn't picked this run up yet
-    // (likely busy running another agent's suite), so keep waiting up to the full run timeout.
-    let watchdog = {
-        let coord = coord.clone();
-        let connect_timeout = Duration::from_secs(cli.server_timeout);
-        tokio::spawn(async move {
-            tokio::time::sleep(connect_timeout).await;
-            if coord.ever_polled.load(Ordering::Relaxed) {
-                return;
-            }
-            let mut active = coord.active.lock().await;
-            if let Some(run) = active.as_mut()
-                && !run.dispatched
-                && let Some(tx) = run.done.take()
-            {
-                let _ = tx.send(Outcome::NotConnected);
-            }
+            freshness,
+            connect_timeout_seconds: cli.server_timeout,
+            run_timeout_seconds: cli.run_timeout,
         })
-    };
+        .await?;
 
-    let outcome = tokio::time::timeout(Duration::from_secs(cli.run_timeout), rx).await;
-    watchdog.abort();
-
-    // Take the run regardless of how it ended so the next call starts clean.
-    let output = {
-        let mut active = coord.active.lock().await;
-        active
-            .take()
-            .map(|run| strip_ansi(&run.output))
-            .unwrap_or_default()
-    };
-
-    match outcome {
-        Ok(Ok(Outcome::Finished(success))) => Ok((output, success)),
-        Ok(Ok(Outcome::NotConnected)) => anyhow::bail!(
+    match response {
+        BrokerRunResponse::Finished { success, output } => Ok((strip_ansi(&output), success)),
+        BrokerRunResponse::NotConnected => anyhow::bail!(
             "Roblox Studio did not pick up the test run within {}s. Make sure Studio is open with \
-             a place that has the jest-companion plugin installed. (If Studio is mid-way through \
-             a long test run for another agent, it can't pick up new runs until that finishes — \
-             try again in a bit.)",
+             a place that has the matching jest-companion plugin installed.",
             cli.server_timeout
         ),
-        Ok(Ok(Outcome::RunError)) => {
-            if output.trim().is_empty() {
+        BrokerRunResponse::RunError { message, output } => {
+            let output = strip_ansi(&output);
+            if output.trim().is_empty() && message.trim().is_empty() {
                 anyhow::bail!(
                     "The test runner reported an error. Check the Studio output for details."
                 )
-            } else {
+            } else if output.trim().is_empty() {
+                anyhow::bail!("The test runner reported an error: {message}")
+            } else if message.trim().is_empty() {
                 anyhow::bail!("The test runner reported an error. Captured output:\n\n{output}")
+            } else {
+                anyhow::bail!(
+                    "The test runner reported an error: {message}\n\nCaptured output:\n\n{output}"
+                )
             }
         }
-        // Sender dropped without sending (shouldn't normally happen).
-        Ok(Err(_)) => anyhow::bail!("The test run ended unexpectedly."),
-        Err(_) => anyhow::bail!(
-            "Timed out after {}s waiting for test results. The suite may be hanging, or Studio \
-             may have spent the whole window busy with another agent's run.",
-            cli.run_timeout
+        BrokerRunResponse::TimedOut { output } => {
+            let output = strip_ansi(&output);
+            if output.trim().is_empty() {
+                anyhow::bail!(
+                    "Timed out after {}s waiting for test results. The suite may be hanging, or Studio may have abandoned the run.",
+                    cli.run_timeout
+                )
+            } else {
+                anyhow::bail!(
+                    "Timed out after {}s waiting for test results. Captured output:\n\n{output}",
+                    cli.run_timeout
+                )
+            }
+        }
+        BrokerRunResponse::Cancelled { output } => {
+            let output = strip_ansi(&output);
+            if output.trim().is_empty() {
+                anyhow::bail!("The test run was cancelled.")
+            } else {
+                anyhow::bail!("The test run was cancelled. Captured output:\n\n{output}")
+            }
+        }
+        BrokerRunResponse::BuildNotReady { message } => anyhow::bail!(
+            "Build output became stale while the run was queued: {message}. Tests were not \
+             dispatched."
         ),
     }
 }
@@ -579,33 +559,103 @@ fn strip_ansi(input: &str) -> String {
 mod tests {
     use super::*;
     use clap::Parser;
-    use std::collections::HashMap;
+    use std::{collections::HashMap, time::Duration};
 
     fn test_config() -> Arc<Config> {
         let mut projects = HashMap::new();
         projects.insert("Game".to_string(), std::path::PathBuf::from("game"));
-        Arc::new(Config { projects })
+        Arc::new(Config {
+            projects,
+            freshness: None,
+        })
     }
 
-    /// Completes runs the way the plugin's HTTP requests would: dispatch whatever is pending,
-    /// then signal it finished.
-    fn spawn_plugin_simulator(coord: Arc<McpCoord>, runs_to_complete: usize) {
+    /// Completes runs through the same run-scoped HTTP protocol used by the Studio plugin.
+    fn spawn_plugin_simulator(broker: Arc<BrokerClient>, runs_to_complete: usize) {
         tokio::spawn(async move {
+            let http = reqwest::Client::new();
             let mut completed = 0;
             while completed < runs_to_complete {
                 tokio::time::sleep(Duration::from_millis(10)).await;
-                coord.ever_polled.store(true, Ordering::Relaxed);
-                let mut active = coord.active.lock().await;
-                if let Some(run) = active.as_mut()
-                    && !run.dispatched
-                {
-                    run.dispatched = true;
-                    run.output.push_str("ok");
-                    if let Some(tx) = run.done.take() {
-                        let _ = tx.send(Outcome::Finished(true));
-                        completed += 1;
-                    }
+                let probe: Value = http
+                    .post(format!("{}/poll", broker.test_url()))
+                    .json(&json!({
+                        "protocolVersion": crate::broker::PROTOCOL_VERSION,
+                        "rojoConnected": true,
+                        "studioId": "mcp-test-studio",
+                        "placeId": 0,
+                        "gameId": 0,
+                        "rojoConnectionUrl": "http://localhost:34872",
+                        "probe": null,
+                    }))
+                    .send()
+                    .await
+                    .unwrap()
+                    .json()
+                    .await
+                    .unwrap();
+                if probe["probe"].is_null() {
+                    continue;
                 }
+                let response: Value = http
+                    .post(format!("{}/poll", broker.test_url()))
+                    .json(&json!({
+                        "protocolVersion": crate::broker::PROTOCOL_VERSION,
+                        "rojoConnected": true,
+                        "studioId": "mcp-test-studio",
+                        "placeId": 0,
+                        "gameId": 0,
+                        "rojoConnectionUrl": "http://localhost:34872",
+                        "probe": {
+                            "runId": probe["probe"]["runId"],
+                            "token": probe["probe"]["token"],
+                            "matches": true,
+                            "reason": "",
+                        },
+                    }))
+                    .send()
+                    .await
+                    .unwrap()
+                    .error_for_status()
+                    .unwrap()
+                    .json()
+                    .await
+                    .unwrap();
+                if response["run"] != true {
+                    continue;
+                }
+                let run_id = response["runId"].as_str().unwrap();
+                http.post(format!("{}/started", broker.test_url()))
+                    .json(&json!({
+                        "runId": run_id,
+                        "studioId": "mcp-test-studio",
+                    }))
+                    .send()
+                    .await
+                    .unwrap()
+                    .error_for_status()
+                    .unwrap();
+                http.post(format!("{}/write", broker.test_url()))
+                    .header(crate::broker::RUN_ID_HEADER, run_id)
+                    .header(crate::broker::WRITE_SEQUENCE_HEADER, "1")
+                    .body("ok")
+                    .send()
+                    .await
+                    .unwrap()
+                    .error_for_status()
+                    .unwrap();
+                http.post(format!("{}/results", broker.test_url()))
+                    .json(&json!({
+                        "runId": run_id,
+                        "success": true,
+                        "expectedWriteCount": 1,
+                    }))
+                    .send()
+                    .await
+                    .unwrap()
+                    .error_for_status()
+                    .unwrap();
+                completed += 1;
             }
         });
     }
@@ -618,23 +668,23 @@ mod tests {
     async fn ping_is_answered_while_run_tests_is_in_flight() {
         let (client, server) = tokio::io::duplex(64 * 1024);
         let (server_read, server_write) = tokio::io::split(server);
+        let temp = tempfile::tempdir().unwrap();
+        std::fs::write(
+            temp.path().join("jest-companion.toml"),
+            "[projects]\nGame = \"game\"\n",
+        )
+        .unwrap();
 
-        let coord = Arc::new(McpCoord::new(true));
+        let broker = crate::broker::test_client().await;
         // Never polled + short server timeout: run_tests resolves on its own after ~1s.
         let cli = Arc::new(Cli::parse_from([
-            "jest-companion",
-            "--mcp",
-            "--server-timeout",
-            "1",
-            "/tmp",
+            "jest-companion".into(),
+            "--mcp".into(),
+            "--server-timeout".into(),
+            "1".into(),
+            temp.path().as_os_str().to_owned(),
         ]));
-        tokio::spawn(serve_io(
-            server_read,
-            server_write,
-            coord,
-            cli,
-            test_config(),
-        ));
+        tokio::spawn(serve_io(server_read, server_write, broker, cli));
 
         let (client_read, mut client_write) = tokio::io::split(client);
         client_write
@@ -661,52 +711,29 @@ mod tests {
     // behind the first (and then run), not fail with "already in progress".
     #[tokio::test]
     async fn concurrent_run_tests_calls_queue_instead_of_failing() {
-        let coord = Arc::new(McpCoord::new(true));
-        coord.ever_polled.store(true, Ordering::Relaxed);
+        let broker = crate::broker::test_client().await;
         let cli = Arc::new(Cli::parse_from(["jest-companion", "--mcp", "/tmp"]));
         let config = test_config();
 
-        spawn_plugin_simulator(coord.clone(), 2);
+        spawn_plugin_simulator(broker.clone(), 2);
 
-        let spawn_run = |coord: Arc<McpCoord>, cli: Arc<Cli>, config: Arc<Config>| {
+        let spawn_run = |broker: Arc<BrokerClient>, cli: Arc<Cli>, config: Arc<Config>| {
             tokio::spawn(async move {
-                run_tests(RunTestsParams::default(), &coord, &cli, &config).await
+                run_tests(RunTestsParams::default(), &broker, &cli, &config).await
             })
         };
-        let first = spawn_run(coord.clone(), cli.clone(), config.clone());
-        let second = spawn_run(coord, cli, config);
+        let first = spawn_run(broker.clone(), cli.clone(), config.clone());
+        let second = spawn_run(broker, cli, config);
 
         let (first, second) = tokio::join!(first, second);
         let (output, success) = first.unwrap().expect("first run should succeed");
         assert!(success);
         assert_eq!(output, "ok");
-        let (output, success) = second.unwrap().expect("queued run should succeed, not error");
+        let (output, success) = second
+            .unwrap()
+            .expect("queued run should succeed, not error");
         assert!(success);
         assert_eq!(output, "ok");
-    }
-
-    // A server that started with no port must start working once the background rebinder gets
-    // one, instead of being broken for its whole lifetime.
-    #[tokio::test]
-    async fn run_tests_recovers_once_a_port_frees_up() {
-        let coord = Arc::new(McpCoord::new(false));
-        coord.ever_polled.store(true, Ordering::Relaxed);
-        let cli = Arc::new(Cli::parse_from(["jest-companion", "--mcp", "/tmp"]));
-        let config = test_config();
-
-        let err = run_tests(RunTestsParams::default(), &coord, &cli, &config)
-            .await
-            .expect_err("must fail while there is no port");
-        assert!(err.to_string().contains("no HTTP port"));
-
-        // The background rebinder grabbed a freed port.
-        coord.http_available.store(true, Ordering::Relaxed);
-        spawn_plugin_simulator(coord.clone(), 1);
-
-        let (_, success) = run_tests(RunTestsParams::default(), &coord, &cli, &config)
-            .await
-            .expect("must work after the rebinder got a port");
-        assert!(success);
     }
 
     #[test]
@@ -729,13 +756,15 @@ mod tests {
     #[test]
     fn tool_options_only_serialize_provided_fields() {
         let opts = ToolOptions {
+            clear_studio_output: Some(true),
             test_name_pattern: Some("auth".to_string()),
             verbose: Some(true),
             ..Default::default()
         };
         let value = serde_json::to_value(&opts).unwrap();
         let obj = value.as_object().unwrap();
-        assert_eq!(obj.len(), 2);
+        assert_eq!(obj.len(), 3);
+        assert_eq!(obj.get("clearStudioOutput").unwrap(), true);
         assert_eq!(obj.get("testNamePattern").unwrap(), "auth");
         assert_eq!(obj.get("verbose").unwrap(), true);
     }
@@ -752,5 +781,90 @@ mod tests {
             Some(vec!["Foo".to_string(), "Bar".to_string()])
         );
         assert_eq!(params.options.test_name_pattern.as_deref(), Some("auth"));
+    }
+
+    #[tokio::test]
+    async fn every_tool_request_reloads_the_config_from_disk() {
+        let temp = tempfile::tempdir().unwrap();
+        let config_path = temp.path().join("jest-companion.toml");
+        std::fs::write(&config_path, "[projects]\nFirst = \"first\"\n").unwrap();
+        let cli = Arc::new(Cli::parse_from([
+            "jest-companion".into(),
+            "--mcp".into(),
+            temp.path().as_os_str().to_owned(),
+        ]));
+        let broker = crate::broker::test_client().await;
+
+        let first = call_tool("list_projects", json!({}), &broker, &cli).await;
+        assert!(
+            first["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("First")
+        );
+
+        std::fs::write(&config_path, "[projects]\nSecond = \"second\"\n").unwrap();
+        let second = call_tool("list_projects", json!({}), &broker, &cli).await;
+        let text = second["content"][0]["text"].as_str().unwrap();
+        assert!(text.contains("Second"));
+        assert!(!text.contains("First"));
+
+        std::fs::write(&config_path, "this is not valid = [toml").unwrap();
+        let invalid = call_tool("run_tests", json!({}), &broker, &cli).await;
+        assert_eq!(invalid["isError"], true);
+        let text = invalid["content"][0]["text"].as_str().unwrap();
+        assert!(text.contains("Could not parse jest-companion config"));
+        assert!(text.contains(config_path.to_str().unwrap()));
+    }
+
+    #[tokio::test]
+    async fn cancelled_tool_call_releases_the_global_queue_for_the_next_request() {
+        let temp = tempfile::tempdir().unwrap();
+        std::fs::write(
+            temp.path().join("jest-companion.toml"),
+            "[projects]\nGame = \"game\"\n",
+        )
+        .unwrap();
+        let (client, server) = tokio::io::duplex(64 * 1024);
+        let (server_read, server_write) = tokio::io::split(server);
+        let broker = crate::broker::test_client().await;
+        let cli = Arc::new(Cli::parse_from([
+            "jest-companion".into(),
+            "--mcp".into(),
+            "--server-timeout".into(),
+            "10".into(),
+            temp.path().as_os_str().to_owned(),
+        ]));
+        tokio::spawn(serve_io(server_read, server_write, broker.clone(), cli));
+
+        let (client_read, mut client_write) = tokio::io::split(client);
+        client_write
+            .write_all(
+                b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"run_tests\",\"arguments\":{}}}\n\
+                  {\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"run_tests\",\"arguments\":{}}}\n\
+                  {\"jsonrpc\":\"2.0\",\"method\":\"notifications/cancelled\",\"params\":{\"requestId\":1,\"reason\":\"caller stopped waiting\"}}\n",
+            )
+            .await
+            .unwrap();
+
+        // Let the broker observe the cancelled HTTP waiter before Studio asks for work.
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        spawn_plugin_simulator(broker, 1);
+        let mut lines = BufReader::new(client_read).lines();
+        let response: Value = serde_json::from_str(
+            &tokio::time::timeout(Duration::from_secs(3), lines.next_line())
+                .await
+                .expect("the uncancelled request should not remain blocked")
+                .unwrap()
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(response["id"], 2);
+        assert!(
+            response["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("Test run PASSED")
+        );
     }
 }

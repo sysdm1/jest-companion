@@ -6,11 +6,10 @@ local Workspace = game:GetService("Workspace")
 local FileSystemService = {}
 
 -- jest-companion's runner (init.server.luau) stashes the URL of the server that dispatched the
--- current run here, so filesystem ops go back to the right one (the CLI and MCP server use
--- different ports). Fall back to the CLI port for safety.
-local function fsUrl(): string
-	return (Workspace:GetAttribute("__JestCompanion_ServerUrl") or "http://127.0.0.1:28860") .. "/fs"
-end
+-- current run here. This module is hot-loaded once per run, so capture an immutable context now.
+local serverUrl = Workspace:GetAttribute("__JestCompanion_ServerUrl") or "http://127.0.0.1:28860"
+local runId = assert(Workspace:GetAttribute("__JestCompanion_RunId"), "jest-companion run ID is missing")
+local fsUrl = serverUrl .. "/fs"
 
 local function encodeSegments(p)
 	local parts = string.split(p, "/")
@@ -22,14 +21,13 @@ end
 
 local function request(op, method, path, body)
 	local encoded = encodeSegments(path)
-	local URL = fsUrl()
 	local url
 	if op == "file" then
-		url = `{URL}/file/{encoded}`
+		url = `{fsUrl}/file/{encoded}`
 	elseif op == "dir" then
-		url = `{URL}/dir/{encoded}`
+		url = `{fsUrl}/dir/{encoded}`
 	elseif op == "exists" then
-		url = `{URL}/exists/{encoded}`
+		url = `{fsUrl}/exists/{encoded}`
 	else
 		error(`unknown op {op}`)
 	end
@@ -38,7 +36,10 @@ local function request(op, method, path, body)
 		Url = url,
 		Method = method,
 		Body = body,
-		Headers = { ["Content-Type"] = "text/plain" },
+		Headers = {
+			["Content-Type"] = "text/plain",
+			["X-Jest-Companion-Run-Id"] = runId,
+		},
 		Compress = Enum.HttpCompression.None,
 	})
 

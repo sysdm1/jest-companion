@@ -1,9 +1,15 @@
-use crate::{cli::Cli, config::Config, mcp::McpCoord, resolver::resolve_path};
+use crate::{
+    broker::{BrokerClient, PROTOCOL_VERSION, RUN_ID_HEADER},
+    cli::Cli,
+    config::Config,
+    freshness::FreshnessExpectation,
+    resolver::resolve_path,
+};
 use anyhow::Context;
 use axum::{
     Json, Router,
     extract::{DefaultBodyLimit, Path as AxumPath, State},
-    http::StatusCode,
+    http::{HeaderMap, StatusCode},
     response::IntoResponse,
     routing::{delete, get, post, put},
 };
@@ -11,47 +17,39 @@ use clap::Parser;
 use fs_err::tokio as fs;
 use indicatif::{MultiProgress, ProgressBar, ProgressStyle};
 use indicatif_log_bridge::LogWrapper;
-use log::{debug, error, info, warn};
+use log::{debug, error, warn};
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
-use std::{sync::Arc, time::Duration};
+use serde_json::{Value, json};
+use std::{
+    collections::{BTreeMap, HashMap},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::{Duration, Instant},
+};
 use tokio::sync::Mutex;
 
+mod broker;
 mod cli;
 mod config;
+mod freshness;
 mod mcp;
 mod resolver;
+mod rojo_json;
 
 /// The one-shot CLI owns this port.
 const CLI_PORT: u16 = 28860;
-/// Each `--mcp` server binds the first free port in this range, so several agents can each run
-/// their own MCP server at once. The Studio plugin polls the CLI port plus this range (round-robin)
-/// and serves whichever has a run pending — runs still execute one at a time, since Studio runs
-/// suites serially.
-const MCP_PORT_MIN: u16 = 28861;
-const MCP_PORT_MAX: u16 = 28868;
-
 #[derive(Clone)]
 struct AppState {
     args: Arc<Cli>,
     config: Arc<Config>,
-    coord: Coordinator,
-}
-
-/// Whatever drives a test run differs between the two modes, so the HTTP handlers delegate the
-/// mode-specific bits (where do options come from, where does output go, what happens when a run
-/// finishes) to one of these.
-#[derive(Clone)]
-enum Coordinator {
-    /// One-shot CLI: there is exactly one run, output goes to the spinner, and the process exits
-    /// when results come back.
-    Cli(Arc<CliCoord>),
-    /// Long-running MCP server: many runs over the process lifetime, each driven by a `run_tests`
-    /// tool call.
-    Mcp(Arc<McpCoord>),
+    coord: Arc<CliCoord>,
 }
 
 struct CliCoord {
+    run_id: String,
+    writes: Mutex<BTreeMap<u64, String>>,
     spinner: Mutex<ProgressBar>,
     plugin_connected: Mutex<bool>,
     received_first_write: Mutex<bool>,
@@ -59,6 +57,35 @@ struct CliCoord {
     /// otherwise every duplicate poll (a second Studio window, or a stale plugin loop left behind
     /// by a hot-reload) floods the log every 0.5s for the whole run.
     duplicate_poll_warned: Mutex<bool>,
+    probe_tokens: Mutex<HashMap<String, CliProbe>>,
+    target_studio_id: Mutex<Option<String>>,
+    dispatched_freshness: Mutex<Vec<FreshnessExpectation>>,
+    connect_started_at: Mutex<Instant>,
+    freshness_started_at: Mutex<Option<Instant>>,
+    probe_started_at: Mutex<Option<Instant>>,
+    claimed_at: Mutex<Option<Instant>>,
+    started_at: Mutex<Option<Instant>>,
+    completed: AtomicBool,
+    completion: Mutex<Option<CliCompletion>>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+enum CliCompletion {
+    Results {
+        success: bool,
+        expected_write_count: u64,
+    },
+    RunError {
+        message: String,
+        expected_write_count: u64,
+        output_complete: bool,
+    },
+    TimedOut,
+}
+
+struct CliProbe {
+    token: String,
+    freshness: Vec<FreshnessExpectation>,
 }
 
 #[tokio::main]
@@ -75,6 +102,14 @@ async fn main() -> anyhow::Result<()> {
 /// The original one-shot behaviour: spin up the server, wait for the Studio plugin to run the
 /// tests once, print the output, and exit with the test result.
 async fn run_cli(args: Cli) -> anyhow::Result<()> {
+    let mut args = args;
+    args.path = tokio::fs::canonicalize(&args.path).await.with_context(|| {
+        format!(
+            "Could not canonicalize jest-companion project root '{}'",
+            args.path.display()
+        )
+    })?;
+
     let logger =
         env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info"))
             .format_timestamp(None)
@@ -92,20 +127,35 @@ async fn run_cli(args: Cli) -> anyhow::Result<()> {
 
     let spinner = multi.add(ProgressBar::new_spinner());
     spinner.set_style(ProgressStyle::default_spinner());
-    spinner.set_message("Waiting for plugin");
     spinner.enable_steady_tick(Duration::from_millis(100));
 
+    spinner.set_message("Waiting for fresh build output");
+    freshness::wait(&config, &args.path).await?;
+    spinner.set_message("Waiting for plugin");
+
     let coord = Arc::new(CliCoord {
+        run_id: uuid::Uuid::new_v4().to_string(),
+        writes: Mutex::new(BTreeMap::new()),
         spinner: Mutex::new(spinner),
         plugin_connected: Mutex::new(false),
         received_first_write: Mutex::new(false),
         duplicate_poll_warned: Mutex::new(false),
+        probe_tokens: Mutex::new(HashMap::new()),
+        target_studio_id: Mutex::new(None),
+        dispatched_freshness: Mutex::new(Vec::new()),
+        connect_started_at: Mutex::new(Instant::now()),
+        freshness_started_at: Mutex::new(None),
+        probe_started_at: Mutex::new(None),
+        claimed_at: Mutex::new(None),
+        started_at: Mutex::new(None),
+        completed: AtomicBool::new(false),
+        completion: Mutex::new(None),
     });
 
     let state = AppState {
         args: Arc::new(args),
         config: Arc::new(config),
-        coord: Coordinator::Cli(coord),
+        coord,
     };
 
     let listener = tokio::net::TcpListener::bind(("127.0.0.1", CLI_PORT)).await?;
@@ -113,15 +163,74 @@ async fn run_cli(args: Cli) -> anyhow::Result<()> {
     {
         let state = state.clone();
         tokio::spawn(async move {
-            tokio::time::sleep(Duration::from_secs(state.args.server_timeout)).await;
-
-            if let Coordinator::Cli(coord) = &state.coord {
-                let spinner = coord.spinner.lock().await;
-                spinner.finish_and_clear();
+            loop {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                if state.coord.completed.load(Ordering::Relaxed) {
+                    return;
+                }
+                let started_at = *state.coord.started_at.lock().await;
+                let claimed_at = *state.coord.claimed_at.lock().await;
+                let freshness_started_at = *state.coord.freshness_started_at.lock().await;
+                let probe_started_at = *state.coord.probe_started_at.lock().await;
+                let timed_out = if let Some(started_at) = started_at {
+                    (started_at.elapsed()
+                        >= Duration::from_secs(state.args.run_timeout) + broker::delivery_grace())
+                    .then_some("The test run exceeded its run timeout")
+                } else if let Some(claimed_at) = claimed_at {
+                    let freshness_timeout = state
+                        .config
+                        .freshness
+                        .as_ref()
+                        .map_or(state.args.server_timeout, |freshness| {
+                            freshness.timeout_seconds
+                        });
+                    (claimed_at.elapsed()
+                        >= Duration::from_secs(freshness_timeout) + Duration::from_secs(5))
+                    .then_some("Studio did not acknowledge a fresh test start")
+                } else if let Some(freshness_started_at) = freshness_started_at {
+                    let freshness_timeout = state
+                        .config
+                        .freshness
+                        .as_ref()
+                        .map_or(state.args.server_timeout, |freshness| {
+                            freshness.timeout_seconds
+                        });
+                    (freshness_started_at.elapsed() >= Duration::from_secs(freshness_timeout))
+                        .then_some("Build output did not become ready")
+                } else if let Some(probe_started_at) = probe_started_at {
+                    let freshness_timeout = state
+                        .config
+                        .freshness
+                        .as_ref()
+                        .map_or(state.args.server_timeout, |freshness| {
+                            freshness.timeout_seconds
+                        });
+                    (probe_started_at.elapsed() >= Duration::from_secs(freshness_timeout))
+                        .then_some(
+                            "No connected Studio matched the configured project and build output",
+                        )
+                } else {
+                    (state.coord.connect_started_at.lock().await.elapsed()
+                        >= Duration::from_secs(state.args.server_timeout))
+                    .then_some("No matching Studio picked up the test run")
+                };
+                if let Some(message) = timed_out {
+                    let mut completion = state.coord.completion.lock().await;
+                    if completion.is_some() {
+                        return;
+                    }
+                    *completion = Some(CliCompletion::TimedOut);
+                    state.coord.completed.store(true, Ordering::Relaxed);
+                    let spinner = state.coord.spinner.lock().await;
+                    let writes = state.coord.writes.lock().await;
+                    for chunk in writes.values() {
+                        spinner.println(chunk);
+                    }
+                    spinner.finish_and_clear();
+                    error!("{message}");
+                    std::process::exit(1);
+                }
             }
-
-            error!("No places have reported anything. Studio might not be open?");
-            std::process::exit(1);
         })
     };
 
@@ -130,8 +239,8 @@ async fn run_cli(args: Cli) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Run as an MCP server: keep the HTTP server alive for the whole session and let `run_tests` tool
-/// calls drive individual runs through the [`McpCoord`].
+/// Run as an MCP server. Every stdio process submits to the single machine-local broker; the first
+/// process to need it becomes its owner, and followers share its global FIFO.
 async fn run_mcp(args: Cli) -> anyhow::Result<()> {
     // The MCP protocol owns stdout, so logs must go to stderr and we skip the spinner entirely.
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info"))
@@ -140,95 +249,19 @@ async fn run_mcp(args: Cli) -> anyhow::Result<()> {
         .target(env_logger::Target::Stderr)
         .init();
 
-    // Unlike the CLI, a missing/invalid config shouldn't take down the server (which would just
-    // make the client's connection fail). Start anyway; run_tests reports the problem clearly.
-    let config = match fs::read_to_string(args.path.join("jest-companion.toml")).await {
-        Ok(contents) => match toml::from_str::<Config>(&contents) {
-            Ok(config) => config,
-            Err(e) => {
-                error!("Failed to parse jest-companion.toml: {e}");
-                Config::default()
-            }
-        },
-        Err(e) => {
-            warn!(
-                "Could not read jest-companion.toml ({e}); run_tests will fail until it exists. \
-                 Looked in {}",
-                args.path.display()
-            );
-            Config::default()
-        }
-    };
-
     let args = Arc::new(args);
-    let config = Arc::new(config);
 
-    // The HTTP server (which the Studio plugin reports to) is best-effort. We bind the first free
-    // port in the range so multiple agents can each run their own MCP server; only if EVERY port is
-    // taken do we give up the HTTP side for now. Binding must never be fatal — otherwise this
-    // process would exit before completing the stdio handshake and the client would just see
-    // "failed to connect". Serve the stdio connection regardless; run_tests reports clearly while
-    // it has no port.
-    let listener = bind_first_free_mcp_port().await;
-
-    let coord = Arc::new(McpCoord::new(listener.is_some()));
-    let state = AppState {
-        args: args.clone(),
-        config: config.clone(),
-        coord: Coordinator::Mcp(coord.clone()),
-    };
-
-    match listener {
-        Some((listener, port)) => {
-            info!("jest-companion MCP server reachable on 127.0.0.1:{port}");
-            tokio::spawn(async move {
-                if let Err(e) = axum::serve(listener, router(state)).await {
-                    error!("HTTP server error: {e}");
-                }
-            });
-        }
-        None => {
-            warn!(
-                "All MCP ports ({MCP_PORT_MIN}-{MCP_PORT_MAX}) are in use, so too many \
-                 jest-companion MCP servers are already running. This instance will connect, and \
-                 run_tests will become available as soon as one of them exits."
-            );
-            // Keep retrying in the background so this server heals once a port frees up, rather
-            // than staying broken for its whole lifetime while ports sit idle.
-            let coord = coord.clone();
-            tokio::spawn(async move {
-                loop {
-                    tokio::time::sleep(Duration::from_secs(2)).await;
-                    if let Some((listener, port)) = bind_first_free_mcp_port().await {
-                        coord
-                            .http_available
-                            .store(true, std::sync::atomic::Ordering::Relaxed);
-                        info!("jest-companion MCP server now reachable on 127.0.0.1:{port}");
-                        if let Err(e) = axum::serve(listener, router(state)).await {
-                            error!("HTTP server error: {e}");
-                        }
-                        return;
-                    }
-                }
-            });
-        }
-    }
-
-    mcp::serve(coord, args, config).await
-}
-
-async fn bind_first_free_mcp_port() -> Option<(tokio::net::TcpListener, u16)> {
-    for port in MCP_PORT_MIN..=MCP_PORT_MAX {
-        if let Ok(listener) = tokio::net::TcpListener::bind(("127.0.0.1", port)).await {
-            return Some((listener, port));
-        }
-    }
-    None
+    let broker = Arc::new(BrokerClient::new());
+    let result = mcp::serve(broker.clone(), args).await;
+    broker.drain_owned_broker(Duration::from_secs(2)).await;
+    result
 }
 
 fn router(state: AppState) -> Router {
     Router::new()
         .route("/poll", post(poll))
+        .route("/started", post(started))
+        .route("/run-status", post(run_status))
         .route("/write", post(write))
         .route("/results", post(results))
         .route("/run-error", post(run_error))
@@ -240,13 +273,35 @@ fn router(state: AppState) -> Router {
         .layer(DefaultBodyLimit::max(1024 * 1024 * 1024))
 }
 
-const PROTOCOL_VERSION: &str = "3";
-
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct PollRequestBody {
     protocol_version: String,
     rojo_connected: bool,
+    studio_id: String,
+    place_id: u64,
+    game_id: u64,
+    rojo_connection_url: Option<String>,
+    probe: Option<CliProbeResult>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct CliProbeResult {
+    run_id: String,
+    token: String,
+    matches: bool,
+    #[serde(default)]
+    reason: String,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct CliProbeRequest {
+    run_id: String,
+    token: String,
+    projects: Vec<String>,
+    freshness: Vec<FreshnessExpectation>,
 }
 
 #[derive(Serialize)]
@@ -258,10 +313,14 @@ struct PollResponseBody {
     /// MCP mode it's only true when a `run_tests` call is waiting, so the plugin can poll quietly
     /// the rest of the time.
     run: bool,
+    run_id: Option<String>,
     /// How many seconds the plugin should let the run go before abandoning it and reporting a run
     /// error (mirrors this server's --run-timeout). Without this, a hanging suite wedged the
     /// plugin's poll loop forever, blocking every other server until the place was reopened.
     run_timeout: u64,
+    freshness_timeout: u64,
+    freshness: Vec<FreshnessExpectation>,
+    probe: Option<CliProbeRequest>,
 }
 
 async fn poll(
@@ -283,202 +342,461 @@ async fn poll(
         )
             .into_response();
     }
+    if body.studio_id.is_empty() {
+        return (StatusCode::BAD_REQUEST, "studioId must not be empty").into_response();
+    }
+    let _studio_metadata = (
+        body.place_id,
+        body.game_id,
+        body.rojo_connection_url.as_deref(),
+    );
 
-    match &state.coord {
-        Coordinator::Cli(coord) => {
-            let mut plugin_connected = coord.plugin_connected.lock().await;
-            if *plugin_connected {
-                // Another plugin is polling while one already owns this one-shot run — a second
-                // Studio window, or a stale loop left behind by a plugin hot-reload. Tell it to
-                // stay idle (run: false) instead of rejecting with a 400, which the plugin treats
-                // as an error and retries loudly. Warn once so the situation is still discoverable.
-                let mut warned = coord.duplicate_poll_warned.lock().await;
-                if !*warned {
-                    *warned = true;
-                    warn!(
-                        "Another plugin polled while one is already running the tests (e.g. a \
-                         second Studio window, or a stale plugin from a hot-reload). Ignoring it \
-                         for the rest of this run."
-                    );
-                }
-                return (
-                    StatusCode::OK,
-                    Json(PollResponseBody {
-                        projects: Vec::new(),
-                        options: Value::Object(Default::default()),
-                        run: false,
-                        run_timeout: state.args.run_timeout,
+    let coord = &state.coord;
+    let mut plugin_connected = coord.plugin_connected.lock().await;
+    if *plugin_connected {
+        let mut warned = coord.duplicate_poll_warned.lock().await;
+        if !*warned {
+            *warned = true;
+            warn!("Another Studio plugin polled while one already owns this CLI run; ignoring it");
+        }
+        return idle_poll_response(&state);
+    }
+
+    let freshness = match freshness::snapshot(&state.config, &state.args.path).await {
+        Ok(freshness) => freshness,
+        Err(error) => {
+            if error.is_terminal() {
+                let spinner = state.coord.spinner.lock().await;
+                spinner.finish_and_clear();
+                log::error!("{error}");
+                tokio::spawn(async move {
+                    tokio::time::sleep(Duration::from_millis(25)).await;
+                    std::process::exit(1);
+                });
+            }
+            state
+                .coord
+                .freshness_started_at
+                .lock()
+                .await
+                .get_or_insert_with(Instant::now);
+            *state.coord.probe_started_at.lock().await = None;
+            state.coord.probe_tokens.lock().await.clear();
+            debug!("Build output not ready for CLI dispatch: {error}");
+            return idle_poll_response(&state);
+        }
+    };
+    if state
+        .coord
+        .freshness_started_at
+        .lock()
+        .await
+        .take()
+        .is_some()
+    {
+        *state.coord.connect_started_at.lock().await = Instant::now();
+    }
+    if !body.rojo_connected {
+        warn!("Rojo is not connected on the running Studio instance");
+    }
+
+    let projects: Vec<String> = state.config.projects.keys().cloned().collect();
+    let mut probe_tokens = coord.probe_tokens.lock().await;
+    if probe_tokens
+        .values()
+        .any(|issued| issued.freshness != freshness)
+    {
+        probe_tokens.clear();
+        *coord.probe_started_at.lock().await = Some(Instant::now());
+    }
+    let probe_matches = body.probe.as_ref().is_some_and(|probe| {
+        probe.run_id == coord.run_id
+            && probe_tokens
+                .get(&body.studio_id)
+                .is_some_and(|issued| issued.token == probe.token && issued.freshness == freshness)
+            && probe.matches
+    });
+    if let Some(probe) = &body.probe
+        && probe.run_id == coord.run_id
+        && probe_tokens
+            .get(&body.studio_id)
+            .is_some_and(|issued| issued.token == probe.token)
+    {
+        probe_tokens.remove(&body.studio_id);
+        if !probe.matches {
+            debug!(
+                "Studio '{}' did not match CLI run: {}",
+                body.studio_id, probe.reason
+            );
+        }
+    }
+
+    if probe_matches {
+        *plugin_connected = true;
+        probe_tokens.clear();
+        *coord.target_studio_id.lock().await = Some(body.studio_id);
+        *coord.dispatched_freshness.lock().await = freshness.clone();
+        *coord.claimed_at.lock().await = Some(Instant::now());
+        *coord.probe_started_at.lock().await = None;
+
+        let spinner = coord.spinner.lock().await;
+        spinner.set_message("Waiting for Studio freshness acknowledgement");
+        let options = serde_json::to_value(&state.args.options).unwrap_or(Value::Null);
+        return (
+            StatusCode::OK,
+            Json(PollResponseBody {
+                projects,
+                options,
+                run: true,
+                run_id: Some(coord.run_id.clone()),
+                run_timeout: state.args.run_timeout,
+                freshness_timeout: state
+                    .config
+                    .freshness
+                    .as_ref()
+                    .map_or(state.args.server_timeout, |freshness| {
+                        freshness.timeout_seconds
                     }),
-                )
-                    .into_response();
-            }
-            *plugin_connected = true;
+                freshness,
+                probe: None,
+            }),
+        )
+            .into_response();
+    }
 
-            if !body.rojo_connected {
-                warn!("Rojo is not connected on the running Studio instance");
-            }
+    let token = uuid::Uuid::new_v4().to_string();
+    probe_tokens.insert(
+        body.studio_id,
+        CliProbe {
+            token: token.clone(),
+            freshness: freshness.clone(),
+        },
+    );
+    coord
+        .probe_started_at
+        .lock()
+        .await
+        .get_or_insert_with(Instant::now);
+    (
+        StatusCode::OK,
+        Json(PollResponseBody {
+            projects: Vec::new(),
+            options: Value::Object(Default::default()),
+            run: false,
+            run_id: None,
+            run_timeout: 0,
+            freshness_timeout: 0,
+            freshness: Vec::new(),
+            probe: Some(CliProbeRequest {
+                run_id: coord.run_id.clone(),
+                token,
+                projects,
+                freshness,
+            }),
+        }),
+    )
+        .into_response()
+}
 
-            let spinner = coord.spinner.lock().await;
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct CliStarted {
+    run_id: String,
+    studio_id: String,
+}
+
+async fn run_status(
+    State(state): State<AppState>,
+    Json(request): Json<CliStarted>,
+) -> impl IntoResponse {
+    if request.run_id != state.coord.run_id
+        || state.coord.target_studio_id.lock().await.as_deref() != Some(&request.studio_id)
+        || state.coord.started_at.lock().await.is_none()
+        || state.coord.completed.load(Ordering::Relaxed)
+    {
+        return (StatusCode::CONFLICT, "stale run or wrong Studio identity").into_response();
+    }
+    (StatusCode::OK, Json(json!({ "cancelled": false }))).into_response()
+}
+
+async fn started(
+    State(state): State<AppState>,
+    Json(started): Json<CliStarted>,
+) -> impl IntoResponse {
+    if started.run_id != state.coord.run_id
+        || state.coord.target_studio_id.lock().await.as_deref() != Some(&started.studio_id)
+    {
+        return (StatusCode::CONFLICT, "stale run or wrong Studio identity").into_response();
+    }
+    if state.coord.started_at.lock().await.is_some() {
+        return (StatusCode::OK, ()).into_response();
+    }
+
+    let current = freshness::snapshot(&state.config, &state.args.path).await;
+    let expected = state.coord.dispatched_freshness.lock().await.clone();
+    match current {
+        Ok(current) if current == expected => {
+            *state.coord.started_at.lock().await = Some(Instant::now());
+            let spinner = state.coord.spinner.lock().await;
             spinner.set_message("Waiting for test results");
+            (StatusCode::OK, ()).into_response()
+        }
+        other => {
+            if let Err(error) = &other
+                && error.is_terminal()
+            {
+                let spinner = state.coord.spinner.lock().await;
+                spinner.finish_and_clear();
+                error!("{error}");
+                state.coord.completed.store(true, Ordering::Relaxed);
+                tokio::spawn(async move {
+                    tokio::time::sleep(Duration::from_millis(25)).await;
+                    std::process::exit(1);
+                });
+                return (StatusCode::CONFLICT, error.to_string()).into_response();
+            }
 
-            let projects: Vec<String> = state.config.projects.keys().cloned().collect();
-            let options = serde_json::to_value(&state.args.options).unwrap_or(Value::Null);
-
+            *state.coord.plugin_connected.lock().await = false;
+            *state.coord.target_studio_id.lock().await = None;
+            *state.coord.claimed_at.lock().await = None;
+            *state.coord.connect_started_at.lock().await = Instant::now();
+            *state.coord.probe_started_at.lock().await = None;
+            state.coord.probe_tokens.lock().await.clear();
+            state.coord.dispatched_freshness.lock().await.clear();
+            if other.is_err() {
+                *state.coord.freshness_started_at.lock().await = Some(Instant::now());
+            }
             (
-                StatusCode::OK,
-                Json(PollResponseBody {
-                    projects,
-                    options,
-                    run: true,
-                    run_timeout: state.args.run_timeout,
-                }),
+                StatusCode::TOO_EARLY,
+                "build generation changed; abandon this dispatch and poll again",
             )
                 .into_response()
         }
-        Coordinator::Mcp(coord) => {
-            // Record that Studio is talking to us, so a queued run_tests doesn't fast-fail with
-            // "Studio isn't open" just because Studio is busy running another agent's suite.
-            coord
-                .ever_polled
-                .store(true, std::sync::atomic::Ordering::Relaxed);
-
-            let mut active = coord.active.lock().await;
-            match active.as_mut() {
-                Some(run) if !run.dispatched => {
-                    run.dispatched = true;
-
-                    if !body.rojo_connected {
-                        debug!("Rojo is not connected on the running Studio instance");
-                    }
-
-                    (
-                        StatusCode::OK,
-                        Json(PollResponseBody {
-                            projects: run.projects.clone(),
-                            options: run.options.clone(),
-                            run: true,
-                            run_timeout: state.args.run_timeout,
-                        }),
-                    )
-                        .into_response()
-                }
-                // No run pending (or one is already running): tell the plugin to stay idle.
-                _ => (
-                    StatusCode::OK,
-                    Json(PollResponseBody {
-                        projects: Vec::new(),
-                        options: Value::Object(Default::default()),
-                        run: false,
-                        run_timeout: state.args.run_timeout,
-                    }),
-                )
-                    .into_response(),
-            }
-        }
     }
 }
 
-async fn write(State(state): State<AppState>, data: String) -> impl IntoResponse {
-    match &state.coord {
-        Coordinator::Cli(coord) => {
-            let spinner = coord.spinner.lock().await;
-            let mut received_first_write = coord.received_first_write.lock().await;
-            if !*received_first_write {
-                *received_first_write = true;
-                spinner.set_message("Receiving results");
-            }
-            spinner.println(&data);
-        }
-        Coordinator::Mcp(coord) => {
-            let mut active = coord.active.lock().await;
-            // Only a dispatched run can legitimately receive output. An undispatched run getting
-            // writes means they're strays from a previous run the plugin is still (briefly)
-            // unwinding after that run's tool call timed out — don't let them pollute this one.
-            if let Some(run) = active.as_mut()
-                && run.dispatched
-            {
-                run.output.push_str(&data);
-            }
-        }
+fn idle_poll_response(state: &AppState) -> axum::response::Response {
+    (
+        StatusCode::OK,
+        Json(PollResponseBody {
+            projects: Vec::new(),
+            options: Value::Object(Default::default()),
+            run: false,
+            run_id: None,
+            run_timeout: state.args.run_timeout,
+            freshness_timeout: 0,
+            freshness: Vec::new(),
+            probe: None,
+        }),
+    )
+        .into_response()
+}
+
+fn valid_run_id(state: &AppState, headers: &HeaderMap) -> bool {
+    headers
+        .get(RUN_ID_HEADER)
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|run_id| run_id == state.coord.run_id)
+}
+
+async fn valid_active_run(state: &AppState, headers: &HeaderMap) -> bool {
+    valid_run_id(state, headers)
+        && state.coord.started_at.lock().await.is_some()
+        && !state.coord.completed.load(Ordering::Relaxed)
+}
+
+async fn write(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    data: String,
+) -> impl IntoResponse {
+    if !valid_active_run(&state, &headers).await {
+        return (StatusCode::CONFLICT, "stale or missing run ID").into_response();
     }
+    let sequence = match headers
+        .get(broker::WRITE_SEQUENCE_HEADER)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.parse::<u64>().ok())
+        .filter(|sequence| *sequence > 0)
+    {
+        Some(sequence) => sequence,
+        None => {
+            return (StatusCode::BAD_REQUEST, "missing or invalid write sequence").into_response();
+        }
+    };
+    let spinner = state.coord.spinner.lock().await;
+    let mut received_first_write = state.coord.received_first_write.lock().await;
+    if !*received_first_write {
+        *received_first_write = true;
+        spinner.set_message("Receiving results");
+    }
+    let mut writes = state.coord.writes.lock().await;
+    if let Some(existing) = writes.get(&sequence) {
+        return if existing == &data {
+            (StatusCode::OK, ()).into_response()
+        } else {
+            (StatusCode::CONFLICT, "conflicting duplicate write sequence").into_response()
+        };
+    }
+    writes.insert(sequence, data);
+    (StatusCode::OK, ()).into_response()
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct Results {
+    run_id: String,
     success: bool,
+    expected_write_count: u64,
 }
 
 async fn results(State(state): State<AppState>, Json(results): Json<Results>) -> impl IntoResponse {
-    match &state.coord {
-        Coordinator::Cli(coord) => {
-            let spinner = coord.spinner.lock().await;
-            spinner.finish_and_clear();
-
-            tokio::spawn(async move {
-                tokio::time::sleep(Duration::from_millis(100)).await;
-                std::process::exit(if results.success { 0 } else { 1 });
-            });
-        }
-        Coordinator::Mcp(coord) => {
-            let coord = coord.clone();
-            tokio::spawn(async move {
-                // The plugin sends writes fire-and-forget, so wait a beat for trailing output
-                // before we declare the run done (mirrors the CLI's pre-exit grace period).
-                tokio::time::sleep(Duration::from_millis(150)).await;
-                let mut active = coord.active.lock().await;
-                // `dispatched` guards against a stray result from a previous, abandoned run
-                // completing a queued run that the plugin hasn't even picked up yet.
-                if let Some(run) = active.as_mut()
-                    && run.dispatched
-                    && let Some(tx) = run.done.take()
-                {
-                    let _ = tx.send(mcp::Outcome::Finished(results.success));
-                }
-            });
-        }
+    if results.run_id != state.coord.run_id {
+        return (StatusCode::CONFLICT, "stale or unknown run ID").into_response();
     }
+    let completion = CliCompletion::Results {
+        success: results.success,
+        expected_write_count: results.expected_write_count,
+    };
+    let mut accepted_completion = state.coord.completion.lock().await;
+    if let Some(accepted) = accepted_completion.as_ref() {
+        return if accepted == &completion {
+            (StatusCode::OK, ()).into_response()
+        } else {
+            (
+                StatusCode::CONFLICT,
+                "run already completed with a different outcome",
+            )
+                .into_response()
+        };
+    }
+    if state.coord.started_at.lock().await.is_none() {
+        return (StatusCode::CONFLICT, "test run has not acknowledged start").into_response();
+    }
+    let spinner = state.coord.spinner.lock().await;
+    let writes = state.coord.writes.lock().await;
+    if writes
+        .keys()
+        .next_back()
+        .is_some_and(|sequence| *sequence > results.expected_write_count)
+    {
+        return (
+            StatusCode::BAD_REQUEST,
+            "expectedWriteCount is lower than a received write sequence",
+        )
+            .into_response();
+    }
+    if !(1..=results.expected_write_count).all(|sequence| writes.contains_key(&sequence)) {
+        return (
+            StatusCode::CONFLICT,
+            "result arrived before all output writes",
+        )
+            .into_response();
+    }
+    for sequence in 1..=results.expected_write_count {
+        spinner.println(
+            writes
+                .get(&sequence)
+                .expect("validated complete write sequence"),
+        );
+    }
+    spinner.finish_and_clear();
+    *accepted_completion = Some(completion);
+    state.coord.completed.store(true, Ordering::Relaxed);
+    tokio::spawn(async move {
+        // Give the HTTP response a chance to flush. Output itself is already fully acknowledged.
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        std::process::exit(if results.success { 0 } else { 1 });
+    });
 
-    (StatusCode::OK, ())
+    (StatusCode::OK, ()).into_response()
 }
 
-async fn run_error(State(state): State<AppState>) -> impl IntoResponse {
-    match &state.coord {
-        Coordinator::Cli(coord) => {
-            let spinner = coord.spinner.lock().await;
-            spinner.finish_and_clear();
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RunError {
+    run_id: String,
+    #[serde(default)]
+    message: String,
+    expected_write_count: u64,
+    output_complete: bool,
+}
 
-            error!("The test runner encountered an error. See the Studio output for more details.");
-
-            tokio::spawn(async move {
-                tokio::time::sleep(Duration::from_millis(100)).await;
-                std::process::exit(1);
-            });
-        }
-        Coordinator::Mcp(coord) => {
-            let coord = coord.clone();
-            tokio::spawn(async move {
-                tokio::time::sleep(Duration::from_millis(150)).await;
-                let mut active = coord.active.lock().await;
-                // Same `dispatched` guard as /results: don't let a stray error from an abandoned
-                // run fail a queued run the plugin hasn't picked up.
-                if let Some(run) = active.as_mut()
-                    && run.dispatched
-                    && let Some(tx) = run.done.take()
-                {
-                    let _ = tx.send(mcp::Outcome::RunError);
-                }
-            });
+async fn run_error(
+    State(state): State<AppState>,
+    Json(run_error): Json<RunError>,
+) -> impl IntoResponse {
+    if run_error.run_id != state.coord.run_id {
+        return (StatusCode::CONFLICT, "stale or unknown run ID").into_response();
+    }
+    let completion = CliCompletion::RunError {
+        message: run_error.message.clone(),
+        expected_write_count: run_error.expected_write_count,
+        output_complete: run_error.output_complete,
+    };
+    let mut accepted_completion = state.coord.completion.lock().await;
+    if let Some(accepted) = accepted_completion.as_ref() {
+        return if accepted == &completion {
+            (StatusCode::OK, ()).into_response()
+        } else {
+            (
+                StatusCode::CONFLICT,
+                "run already completed with a different outcome",
+            )
+                .into_response()
+        };
+    }
+    let spinner = state.coord.spinner.lock().await;
+    let writes = state.coord.writes.lock().await;
+    if writes
+        .keys()
+        .next_back()
+        .is_some_and(|sequence| *sequence > run_error.expected_write_count)
+    {
+        return (
+            StatusCode::BAD_REQUEST,
+            "expectedWriteCount is lower than a received write sequence",
+        )
+            .into_response();
+    }
+    if run_error.output_complete
+        && !(1..=run_error.expected_write_count).all(|sequence| writes.contains_key(&sequence))
+    {
+        return (
+            StatusCode::CONFLICT,
+            "run error arrived before all output writes",
+        )
+            .into_response();
+    }
+    for sequence in 1..=run_error.expected_write_count {
+        if let Some(chunk) = writes.get(&sequence) {
+            spinner.println(chunk);
         }
     }
+    spinner.finish_and_clear();
+    *accepted_completion = Some(completion);
+    state.coord.completed.store(true, Ordering::Relaxed);
+    error!(
+        "The test runner encountered an error: {}",
+        run_error.message
+    );
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        std::process::exit(1);
+    });
 
-    (StatusCode::OK, ())
+    (StatusCode::OK, ()).into_response()
 }
 
 async fn fs_write(
     State(state): State<AppState>,
+    headers: HeaderMap,
     AxumPath(virtual_path): AxumPath<String>,
     body: String,
 ) -> impl IntoResponse {
+    if !valid_active_run(&state, &headers).await {
+        return (StatusCode::CONFLICT, "stale or missing run ID").into_response();
+    }
     match resolve_path(&state.config, &virtual_path, &state.args.path) {
         Some(real_path) => {
             if let Some(parent) = real_path.parent()
@@ -500,8 +818,12 @@ async fn fs_write(
 
 async fn fs_create_dir_all(
     State(state): State<AppState>,
+    headers: HeaderMap,
     AxumPath(virtual_path): AxumPath<String>,
 ) -> impl IntoResponse {
+    if !valid_active_run(&state, &headers).await {
+        return (StatusCode::CONFLICT, "stale or missing run ID").into_response();
+    }
     match resolve_path(&state.config, &virtual_path, &state.args.path) {
         Some(real_path) => match fs::create_dir_all(&real_path).await {
             Ok(_) => {
@@ -516,8 +838,12 @@ async fn fs_create_dir_all(
 
 async fn fs_exists(
     State(state): State<AppState>,
+    headers: HeaderMap,
     AxumPath(virtual_path): AxumPath<String>,
 ) -> impl IntoResponse {
+    if !valid_active_run(&state, &headers).await {
+        return (StatusCode::CONFLICT, "stale or missing run ID").into_response();
+    }
     match resolve_path(&state.config, &virtual_path, &state.args.path) {
         Some(real_path) => match fs::metadata(&real_path).await {
             Ok(_) => (StatusCode::OK, ()).into_response(),
@@ -529,8 +855,12 @@ async fn fs_exists(
 
 async fn fs_delete(
     State(state): State<AppState>,
+    headers: HeaderMap,
     AxumPath(virtual_path): AxumPath<String>,
 ) -> impl IntoResponse {
+    if !valid_active_run(&state, &headers).await {
+        return (StatusCode::CONFLICT, "stale or missing run ID").into_response();
+    }
     match resolve_path(&state.config, &virtual_path, &state.args.path) {
         Some(real_path) => match fs::remove_file(&real_path).await {
             Ok(_) => {
@@ -548,31 +878,82 @@ mod tests {
     use super::*;
     use axum::body::Body;
     use axum::http::Request;
+    use serde_json::json;
     use tower::ServiceExt; // for `oneshot`
 
     fn cli_app() -> Router {
         let coord = Arc::new(CliCoord {
+            run_id: "test-run".to_string(),
+            writes: Mutex::new(BTreeMap::new()),
             spinner: Mutex::new(ProgressBar::hidden()),
             plugin_connected: Mutex::new(false),
             received_first_write: Mutex::new(false),
             duplicate_poll_warned: Mutex::new(false),
+            probe_tokens: Mutex::new(HashMap::new()),
+            target_studio_id: Mutex::new(None),
+            dispatched_freshness: Mutex::new(Vec::new()),
+            connect_started_at: Mutex::new(Instant::now()),
+            freshness_started_at: Mutex::new(None),
+            probe_started_at: Mutex::new(None),
+            claimed_at: Mutex::new(None),
+            started_at: Mutex::new(None),
+            completed: AtomicBool::new(false),
+            completion: Mutex::new(None),
         });
         let state = AppState {
             args: Arc::new(Cli::parse_from(["jest-companion", "/tmp"])),
             config: Arc::new(Config::default()),
-            coord: Coordinator::Cli(coord),
+            coord,
         };
         router(state)
     }
 
-    async fn post_poll(app: &Router, protocol_version: &str) -> (StatusCode, Value) {
+    fn active_cli_app(writes: BTreeMap<u64, String>) -> Router {
+        let coord = Arc::new(CliCoord {
+            run_id: "test-run".to_string(),
+            writes: Mutex::new(writes),
+            spinner: Mutex::new(ProgressBar::hidden()),
+            plugin_connected: Mutex::new(true),
+            received_first_write: Mutex::new(false),
+            duplicate_poll_warned: Mutex::new(false),
+            probe_tokens: Mutex::new(HashMap::new()),
+            target_studio_id: Mutex::new(Some("studio-a".into())),
+            dispatched_freshness: Mutex::new(Vec::new()),
+            connect_started_at: Mutex::new(Instant::now()),
+            freshness_started_at: Mutex::new(None),
+            probe_started_at: Mutex::new(None),
+            claimed_at: Mutex::new(Some(Instant::now())),
+            started_at: Mutex::new(Some(Instant::now())),
+            completed: AtomicBool::new(false),
+            completion: Mutex::new(None),
+        });
+        router(AppState {
+            args: Arc::new(Cli::parse_from(["jest-companion", "/tmp"])),
+            config: Arc::new(Config::default()),
+            coord,
+        })
+    }
+
+    async fn post_poll(
+        app: &Router,
+        protocol_version: &str,
+        studio_id: &str,
+        probe: Option<Value>,
+    ) -> (StatusCode, Value) {
+        let body = json!({
+            "protocolVersion": protocol_version,
+            "rojoConnected": true,
+            "studioId": studio_id,
+            "placeId": 0,
+            "gameId": 0,
+            "rojoConnectionUrl": "http://localhost:34872",
+            "probe": probe,
+        });
         let req = Request::builder()
             .method("POST")
             .uri("/poll")
             .header("content-type", "application/json")
-            .body(Body::from(format!(
-                r#"{{"protocolVersion":"{protocol_version}","rojoConnected":true}}"#
-            )))
+            .body(Body::from(serde_json::to_vec(&body).unwrap()))
             .unwrap();
         let resp = app.clone().oneshot(req).await.unwrap();
         let status = resp.status();
@@ -590,12 +971,27 @@ mod tests {
     async fn cli_first_poll_runs_then_duplicates_idle() {
         let app = cli_app();
 
-        let (status, body) = post_poll(&app, PROTOCOL_VERSION).await;
+        let (status, probe) = post_poll(&app, PROTOCOL_VERSION, "studio-a", None).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(probe["run"], Value::Bool(false));
+        let (status, body) = post_poll(
+            &app,
+            PROTOCOL_VERSION,
+            "studio-a",
+            Some(json!({
+                "runId": "test-run",
+                "token": probe["probe"]["token"],
+                "matches": true,
+                "reason": "",
+            })),
+        )
+        .await;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(body["run"], Value::Bool(true));
+        assert_eq!(body["runId"], "test-run");
 
         for _ in 0..3 {
-            let (status, body) = post_poll(&app, PROTOCOL_VERSION).await;
+            let (status, body) = post_poll(&app, PROTOCOL_VERSION, "studio-b", None).await;
             assert_eq!(status, StatusCode::OK, "duplicate polls must not 400");
             assert_eq!(
                 body["run"],
@@ -608,46 +1004,82 @@ mod tests {
     #[tokio::test]
     async fn cli_rejects_wrong_protocol_version() {
         let app = cli_app();
-        let (status, _) = post_poll(&app, "999").await;
+        let (status, _) = post_poll(&app, "999", "studio-a", None).await;
         assert_eq!(status, StatusCode::BAD_REQUEST);
     }
 
-    // Multi-agent dispatch: an MCP server stays idle (run:false) until a run_tests call queues a
-    // run, hands it out exactly once, then goes idle again — and any poll marks Studio as seen.
+    async fn post_json(app: &Router, uri: &str, body: Value) -> StatusCode {
+        app.clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(uri)
+                    .header("content-type", "application/json")
+                    .body(Body::from(serde_json::to_vec(&body).unwrap()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap()
+            .status()
+    }
+
     #[tokio::test]
-    async fn mcp_poll_idle_then_dispatches_pending_run_once() {
-        let coord = Arc::new(McpCoord::new(true));
-        let state = AppState {
-            args: Arc::new(Cli::parse_from(["jest-companion", "--mcp", "/tmp"])),
-            config: Arc::new(Config::default()),
-            coord: Coordinator::Mcp(coord.clone()),
+    async fn cli_results_and_run_errors_reject_sequences_above_the_declared_frame() {
+        let mut writes = BTreeMap::new();
+        writes.insert(1, "first".into());
+        writes.insert(2, "extra".into());
+
+        let results_app = active_cli_app(writes.clone());
+        assert_eq!(
+            post_json(
+                &results_app,
+                "/results",
+                json!({
+                    "runId": "test-run",
+                    "success": true,
+                    "expectedWriteCount": 1,
+                }),
+            )
+            .await,
+            StatusCode::BAD_REQUEST
+        );
+
+        let error_app = active_cli_app(writes);
+        assert_eq!(
+            post_json(
+                &error_app,
+                "/run-error",
+                json!({
+                    "runId": "test-run",
+                    "message": "failure",
+                    "expectedWriteCount": 1,
+                    "outputComplete": true,
+                }),
+            )
+            .await,
+            StatusCode::BAD_REQUEST
+        );
+    }
+
+    #[tokio::test]
+    async fn cli_write_retries_are_idempotent_only_for_identical_bytes() {
+        let app = active_cli_app(BTreeMap::new());
+        let write = |body: &'static str| {
+            app.clone().oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/write")
+                    .header(RUN_ID_HEADER, "test-run")
+                    .header(broker::WRITE_SEQUENCE_HEADER, "1")
+                    .body(Body::from(body))
+                    .unwrap(),
+            )
         };
-        let app = router(state);
-
-        // Idle: nothing pending -> run:false, and we record that Studio polled us.
-        let (status, body) = post_poll(&app, PROTOCOL_VERSION).await;
-        assert_eq!(status, StatusCode::OK);
-        assert_eq!(body["run"], Value::Bool(false));
-        assert!(coord.ever_polled.load(std::sync::atomic::Ordering::Relaxed));
-
-        // Queue a run, as run_tests would.
-        let (tx, _rx) = tokio::sync::oneshot::channel();
-        *coord.active.lock().await = Some(mcp::ActiveRun {
-            projects: vec!["Game".to_string()],
-            options: serde_json::json!({}),
-            dispatched: false,
-            output: String::new(),
-            done: Some(tx),
-        });
-
-        // First poll after queuing dispatches it, telling the plugin how long to let it run.
-        let (_status, body) = post_poll(&app, PROTOCOL_VERSION).await;
-        assert_eq!(body["run"], Value::Bool(true));
-        assert_eq!(body["projects"][0], "Game");
-        assert_eq!(body["runTimeout"], 300, "the --run-timeout default");
-
-        // It must only be handed out once; the next poll is idle again.
-        let (_status, body) = post_poll(&app, PROTOCOL_VERSION).await;
-        assert_eq!(body["run"], Value::Bool(false));
+        assert_eq!(write("same").await.unwrap().status(), StatusCode::OK);
+        assert_eq!(write("same").await.unwrap().status(), StatusCode::OK);
+        assert_eq!(
+            write("different").await.unwrap().status(),
+            StatusCode::CONFLICT
+        );
     }
 }

@@ -37,6 +37,11 @@ pub struct Cli {
 #[command(rename_all = "camelCase")]
 #[serde(rename_all = "camelCase")]
 pub struct JestOptions {
+    /// Clear Roblox Studio's Output window before starting the test run. Disabled by default;
+    /// captured Jest output is scoped to the run and does not require clearing Studio logs.
+    #[arg(long)]
+    clear_studio_output: Option<bool>,
+
     /// Automatically clear mock calls, instances, contexts and results before every test.
     /// Equivalent to calling jest.clearAllMocks() before each test. This does not remove any mock implementation that may have been provided.
     #[arg(long, verbatim_doc_comment)]
