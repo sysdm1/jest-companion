@@ -63,6 +63,7 @@ struct CliCoord {
     connect_started_at: Mutex<Instant>,
     freshness_started_at: Mutex<Option<Instant>>,
     probe_started_at: Mutex<Option<Instant>>,
+    last_probe_error: Mutex<Option<String>>,
     claimed_at: Mutex<Option<Instant>>,
     started_at: Mutex<Option<Instant>>,
     completed: AtomicBool,
@@ -146,6 +147,7 @@ async fn run_cli(args: Cli) -> anyhow::Result<()> {
         connect_started_at: Mutex::new(Instant::now()),
         freshness_started_at: Mutex::new(None),
         probe_started_at: Mutex::new(None),
+        last_probe_error: Mutex::new(None),
         claimed_at: Mutex::new(None),
         started_at: Mutex::new(None),
         completed: AtomicBool::new(false),
@@ -175,7 +177,7 @@ async fn run_cli(args: Cli) -> anyhow::Result<()> {
                 let timed_out = if let Some(started_at) = started_at {
                     (started_at.elapsed()
                         >= Duration::from_secs(state.args.run_timeout) + broker::delivery_grace())
-                    .then_some("The test run exceeded its run timeout")
+                    .then(|| "The test run exceeded its run timeout".to_string())
                 } else if let Some(claimed_at) = claimed_at {
                     let freshness_timeout = state
                         .config
@@ -186,7 +188,7 @@ async fn run_cli(args: Cli) -> anyhow::Result<()> {
                         });
                     (claimed_at.elapsed()
                         >= Duration::from_secs(freshness_timeout) + Duration::from_secs(5))
-                    .then_some("Studio did not acknowledge a fresh test start")
+                    .then(|| "Studio did not acknowledge a fresh test start".to_string())
                 } else if let Some(freshness_started_at) = freshness_started_at {
                     let freshness_timeout = state
                         .config
@@ -196,7 +198,7 @@ async fn run_cli(args: Cli) -> anyhow::Result<()> {
                             freshness.timeout_seconds
                         });
                     (freshness_started_at.elapsed() >= Duration::from_secs(freshness_timeout))
-                        .then_some("Build output did not become ready")
+                        .then(|| "Build output did not become ready".to_string())
                 } else if let Some(probe_started_at) = probe_started_at {
                     let freshness_timeout = state
                         .config
@@ -205,14 +207,16 @@ async fn run_cli(args: Cli) -> anyhow::Result<()> {
                         .map_or(state.args.server_timeout, |freshness| {
                             freshness.timeout_seconds
                         });
-                    (probe_started_at.elapsed() >= Duration::from_secs(freshness_timeout))
-                        .then_some(
-                            "No connected Studio matched the configured project and build output",
-                        )
+                    if probe_started_at.elapsed() >= Duration::from_secs(freshness_timeout) {
+                        let last_probe_error = state.coord.last_probe_error.lock().await;
+                        Some(probe_timeout_message(last_probe_error.as_deref()))
+                    } else {
+                        None
+                    }
                 } else {
                     (state.coord.connect_started_at.lock().await.elapsed()
                         >= Duration::from_secs(state.args.server_timeout))
-                    .then_some("No matching Studio picked up the test run")
+                    .then(|| "No matching Studio picked up the test run".to_string())
                 };
                 if let Some(message) = timed_out {
                     let mut completion = state.coord.completion.lock().await;
@@ -237,6 +241,14 @@ async fn run_cli(args: Cli) -> anyhow::Result<()> {
     axum::serve(listener, router(state)).await?;
 
     Ok(())
+}
+
+fn probe_timeout_message(last_probe_error: Option<&str>) -> String {
+    let summary = "No connected Studio matched the configured project and build output";
+    match last_probe_error.filter(|reason| !reason.is_empty()) {
+        Some(reason) => format!("{summary}: {reason}"),
+        None => summary.to_string(),
+    }
 }
 
 /// Run as an MCP server. Every stdio process submits to the single machine-local broker; the first
@@ -381,6 +393,7 @@ async fn poll(
                 .await
                 .get_or_insert_with(Instant::now);
             *state.coord.probe_started_at.lock().await = None;
+            *state.coord.last_probe_error.lock().await = None;
             state.coord.probe_tokens.lock().await.clear();
             debug!("Build output not ready for CLI dispatch: {error}");
             return idle_poll_response(&state);
@@ -408,6 +421,7 @@ async fn poll(
     {
         probe_tokens.clear();
         *coord.probe_started_at.lock().await = Some(Instant::now());
+        *coord.last_probe_error.lock().await = None;
     }
     let probe_matches = body.probe.as_ref().is_some_and(|probe| {
         probe.run_id == coord.run_id
@@ -424,6 +438,14 @@ async fn poll(
     {
         probe_tokens.remove(&body.studio_id);
         if !probe.matches {
+            *coord.last_probe_error.lock().await = Some(if probe.reason.is_empty() {
+                format!(
+                    "Studio '{}' did not match the configured project and build output",
+                    body.studio_id
+                )
+            } else {
+                probe.reason.clone()
+            });
             debug!(
                 "Studio '{}' did not match CLI run: {}",
                 body.studio_id, probe.reason
@@ -438,6 +460,7 @@ async fn poll(
         *coord.dispatched_freshness.lock().await = freshness.clone();
         *coord.claimed_at.lock().await = Some(Instant::now());
         *coord.probe_started_at.lock().await = None;
+        *coord.last_probe_error.lock().await = None;
 
         let spinner = coord.spinner.lock().await;
         spinner.set_message("Waiting for Studio freshness acknowledgement");
@@ -881,7 +904,7 @@ mod tests {
     use serde_json::json;
     use tower::ServiceExt; // for `oneshot`
 
-    fn cli_app() -> Router {
+    fn cli_state() -> AppState {
         let coord = Arc::new(CliCoord {
             run_id: "test-run".to_string(),
             writes: Mutex::new(BTreeMap::new()),
@@ -895,17 +918,21 @@ mod tests {
             connect_started_at: Mutex::new(Instant::now()),
             freshness_started_at: Mutex::new(None),
             probe_started_at: Mutex::new(None),
+            last_probe_error: Mutex::new(None),
             claimed_at: Mutex::new(None),
             started_at: Mutex::new(None),
             completed: AtomicBool::new(false),
             completion: Mutex::new(None),
         });
-        let state = AppState {
+        AppState {
             args: Arc::new(Cli::parse_from(["jest-companion", "/tmp"])),
             config: Arc::new(Config::default()),
             coord,
-        };
-        router(state)
+        }
+    }
+
+    fn cli_app() -> Router {
+        router(cli_state())
     }
 
     fn active_cli_app(writes: BTreeMap<u64, String>) -> Router {
@@ -922,6 +949,7 @@ mod tests {
             connect_started_at: Mutex::new(Instant::now()),
             freshness_started_at: Mutex::new(None),
             probe_started_at: Mutex::new(None),
+            last_probe_error: Mutex::new(None),
             claimed_at: Mutex::new(Some(Instant::now())),
             started_at: Mutex::new(Some(Instant::now())),
             completed: AtomicBool::new(false),
@@ -1006,6 +1034,50 @@ mod tests {
         let app = cli_app();
         let (status, _) = post_poll(&app, "999", "studio-a", None).await;
         assert_eq!(status, StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn cli_probe_timeout_preserves_the_plugins_last_mismatch_reason() {
+        let state = cli_state();
+        let app = router(state.clone());
+
+        let (status, probe) = post_poll(&app, PROTOCOL_VERSION, "studio-a", None).await;
+        assert_eq!(status, StatusCode::OK);
+        let reason = "'ReplicatedStorage/tests' has stale or mismatched script Source bytes";
+        let (status, _) = post_poll(
+            &app,
+            PROTOCOL_VERSION,
+            "studio-a",
+            Some(json!({
+                "runId": "test-run",
+                "token": probe["probe"]["token"],
+                "matches": false,
+                "reason": reason,
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+
+        let last_probe_error = state.coord.last_probe_error.lock().await;
+        assert_eq!(last_probe_error.as_deref(), Some(reason));
+        assert_eq!(
+            probe_timeout_message(last_probe_error.as_deref()),
+            format!(
+                "No connected Studio matched the configured project and build output: {reason}"
+            )
+        );
+    }
+
+    #[test]
+    fn cli_probe_timeout_keeps_a_useful_generic_fallback() {
+        assert_eq!(
+            probe_timeout_message(None),
+            "No connected Studio matched the configured project and build output"
+        );
+        assert_eq!(
+            probe_timeout_message(Some("")),
+            "No connected Studio matched the configured project and build output"
+        );
     }
 
     async fn post_json(app: &Router, uri: &str, body: Value) -> StatusCode {

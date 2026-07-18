@@ -20,8 +20,11 @@ pub enum FreshnessExpectation {
         source: String,
     },
     RojoSources {
+        #[serde(rename = "studioRoot")]
         studio_root: String,
+        #[serde(rename = "scriptCount")]
         script_count: usize,
+        #[serde(rename = "treeSha")]
         tree_sha: String,
     },
 }
@@ -697,6 +700,20 @@ mod tests {
     use super::*;
     use crate::config::{FreshnessConfig, FreshnessMarkerConfig};
     use std::{collections::HashMap, fs as std_fs};
+
+    #[test]
+    fn rojo_sources_serializes_the_exact_plugin_contract() {
+        let expectation = FreshnessExpectation::RojoSources {
+            studio_root: "ReplicatedStorage/tests".into(),
+            script_count: 42,
+            tree_sha: "abc123".into(),
+        };
+
+        assert_eq!(
+            serde_json::to_string(&expectation).unwrap(),
+            r#"{"studioRoot":"ReplicatedStorage/tests","scriptCount":42,"treeSha":"abc123"}"#
+        );
+    }
 
     fn config() -> Config {
         Config {
